@@ -1,0 +1,8 @@
+{"time":"2025-06-27T11:25:35.011845502Z","level":"INFO","msg":"started logging, with flags","port-filename":"/tmp/tmpwydj6exf/port-1982250.txt","pid":1982250,"debug":false,"disable-analytics":false}
+{"time":"2025-06-27T11:25:35.011889679Z","level":"INFO","msg":"FeatureState","shutdownOnParentExitEnabled":false}
+{"time":"2025-06-27T11:25:35.014808182Z","level":"INFO","msg":"Will exit if parent process dies.","ppid":1982250}
+{"time":"2025-06-27T11:25:35.015377779Z","level":"INFO","msg":"server is running","addr":{"IP":"127.0.0.1","Port":35623,"Zone":""}}
+{"time":"2025-06-27T11:25:35.20205764Z","level":"INFO","msg":"connection: ManageConnectionData: new connection created","id":"127.0.0.1:54850"}
+{"time":"2025-06-27T11:25:40.230154436Z","level":"INFO","msg":"handleInformInit: received","streamId":"tqnawjx2","id":"127.0.0.1:54850"}
+{"time":"2025-06-27T11:25:40.348323306Z","level":"INFO","msg":"handleInformInit: stream started","streamId":"tqnawjx2","id":"127.0.0.1:54850"}
+{"time":"2025-06-27T11:26:08.593879358Z","level":"INFO","msg":"Parent process exited, terminating service process."}

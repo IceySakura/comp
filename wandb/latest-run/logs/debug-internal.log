@@ -1,0 +1,7 @@
+{"time":"2025-06-27T11:25:40.230300251Z","level":"INFO","msg":"using version","core version":"0.19.1"}
+{"time":"2025-06-27T11:25:40.230315749Z","level":"INFO","msg":"created symlink","path":"/home/kba/huawei_mixed_precision/wandb/run-20250627_112540-tqnawjx2/logs/debug-core.log"}
+{"time":"2025-06-27T11:25:40.348281404Z","level":"INFO","msg":"created new stream","id":"tqnawjx2"}
+{"time":"2025-06-27T11:25:40.348317297Z","level":"INFO","msg":"stream: started","id":"tqnawjx2"}
+{"time":"2025-06-27T11:25:40.34837633Z","level":"INFO","msg":"handler: started","stream_id":"tqnawjx2"}
+{"time":"2025-06-27T11:25:40.350362783Z","level":"INFO","msg":"sender: started","stream_id":"tqnawjx2"}
+{"time":"2025-06-27T11:25:40.350375569Z","level":"INFO","msg":"writer: Do: started","stream_id":"tqnawjx2"}
