@@ -1,5 +1,5 @@
 # GaLore
-## haha
+
 This repo contains the pre-release version of GaLore algorithm, proposed by [GaLore: Memory-Efficient LLM Training by Gradient Low-Rank Projection](https://arxiv.org/abs/2403.03507).
 
 Gradient Low-Rank Projection (GaLore) is a memory-efficient low-rank training strategy that allows *full-parameter* learning but is more *memory-efficient* than common low-rank adaptation methods, such as LoRA.
@@ -159,3 +159,16 @@ python run_glue.py \
       primaryClass={cs.LG}
 }
 ```
+
+#Mixed-precision training
+##chenchenVC
+
+download conda and git
+```bash
+wget -c https://repo.anaconda.com/archive/Anaconda3-2024.10-1-Linux-x86_64.sh
+bash Anaconda3-2024.10-1-Linux-x86_64.sh
+sudo apt install git -y
+```
+
+
+
