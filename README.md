@@ -160,8 +160,8 @@ python run_glue.py \
 }
 ```
 
-#Mixed-precision training
-##chenchenVC
+# Mixed-precision training
+## chenchenVC
 
 download conda and git
 ```bash
