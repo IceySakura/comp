@@ -26,7 +26,7 @@ class PreprocessedIterableDataset(IterableDataset):
         batch = []
         for example in iter_data:
             tokenized_example = self.tokenizer(
-                example["text"],
+                example["sentence"],
                 max_length=self.max_length,
                 truncation=True,
                 padding="max_length",
@@ -44,5 +44,4 @@ class PreprocessedIterableDataset(IterableDataset):
     def _format_batch(self, batch):
         input_ids = torch.stack([item["input_ids"].squeeze(0) for item in batch])
         attention_mask = torch.stack([item["attention_mask"].squeeze(0) for item in batch])
-
         return {"input_ids": input_ids, "attention_mask": attention_mask}
