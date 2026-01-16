@@ -1,4 +1,30 @@
-torch
-transformers
-bitsandbytes
-tensorly
+# PyTorch with CUDA 12.8 support
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch>=2.5.0
+torchvision>=0.20.0
+torchaudio>=2.5.0
+
+# Transformers & NLP
+transformers>=4.45.0
+datasets>=3.0.0
+tokenizers>=0.20.0
+sentencepiece>=0.2.0
+
+# Optimization
+bitsandbytes>=0.44.0
+
+# Logging & Utils
+loguru>=0.7.0
+tensorboard>=2.18.0
+wandb>=0.18.0
+
+# Math & Tensor
+tensorly>=0.8.0
+numpy>=1.26.0
+
+# Distributed Training
+accelerate>=1.0.0
+
+# Config & CLI
+pyyaml>=6.0
+tqdm>=4.66.0

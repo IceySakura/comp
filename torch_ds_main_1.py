@@ -31,6 +31,13 @@ from peft_pretraining.modeling_llama import LlamaForCausalLM, PrecisionType  # �
 import bitsandbytes as bnb
 from galore_torch import GaLoreAdamW, GaLoreAdamW8bit, GaLoreAdafactor
 
+# Wandb 支持 (可选)
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+
 transformers.logging.set_verbosity_error()
 
 def parse_args(args):
@@ -81,13 +88,28 @@ def parse_args(args):
         help="按层指定低精度类型，格式为'层索引:精度类型,层索引:精度类型'，支持FP16/FP32/FP16"
     )
     
-    # GSS相关参数
-    parser.add_argument("--gss_threshold", type=float, default=2.0, 
-                        help="GSS阈值，超过此值切换到FP32")
+    # GSS/GNMR 相关参数 (基于论文最佳设置)
+    # 对于 BF16/FP32 混合精度，推荐使用两阶段阈值: 初始 1.5, 主训练 1.1
+    parser.add_argument("--gss_threshold", type=float, default=1.5, 
+                        help="GSS/GNMR 阈值，超过此值切换到 FP32 (论文推荐 1.5)")
+    parser.add_argument("--gss_threshold_main", type=float, default=1.1,
+                        help="主训练阶段 GSS 阈值 (两阶段策略，论文推荐 1.1)")
+    parser.add_argument("--gss_init_ratio", type=float, default=0.025,
+                        help="初始阶段步数比例 (默认 2.5%%，之后切换到 gss_threshold_main)")
     parser.add_argument("--gss_increase_threshold", type=float, default=1e9, 
-                        help="GSS增长阈值，当前GSS与前5步平均值之差超过此值切换到FP32")
-    parser.add_argument("--max_fp32_layers", type=int, default=4, 
-                        help="FP32层的最大数量上限")
+                        help="GSS 增长阈值 (BF16/FP32 混合精度不使用，设为 1e9 禁用)")
+    parser.add_argument("--max_fp32_layers", type=int, default=2, 
+                        help="FP32 层的最大数量上限 (论文推荐约 25%% 层数)")
+    
+    # Wandb 参数
+    parser.add_argument("--wandb", action="store_true",
+                        help="启用 wandb 日志记录")
+    parser.add_argument("--wandb_project", type=str, default="mixed-precision-training",
+                        help="Wandb 项目名称")
+    parser.add_argument("--wandb_run_name", type=str, default=None,
+                        help="Wandb run 名称 (默认自动生成)")
+    parser.add_argument("--wandb_entity", type=str, default=None,
+                        help="Wandb entity (用户名或团队名)")
     
     args = parser.parse_args(args)
     args = args_utils.check_args_torchrun_main(args)
@@ -255,8 +277,21 @@ class PrecisionManager:
         # 应用初始精度配置
         self._apply_precision_changes()
     
+    def _get_current_threshold(self):
+        """获取当前 GSS 阈值 (支持两阶段策略)"""
+        # 计算初始阶段的步数
+        total_steps = getattr(self.args, 'num_training_steps', 10000)
+        init_steps = int(total_steps * self.args.gss_init_ratio)
+        
+        # 两阶段阈值策略
+        if self.step < init_steps:
+            return self.args.gss_threshold  # 初始阶段用较宽松的阈值
+        else:
+            # 主训练阶段使用 gss_threshold_main (如果设置了)
+            return getattr(self.args, 'gss_threshold_main', self.args.gss_threshold)
+    
     def update_precision_policy(self):
-        """更新精度策略，加入GSS_increase判据"""
+        """更新精度策略，加入GSS_increase判据和两阶段阈值"""
         self.step += 1
         
         # 前100步保持初始状态
@@ -265,6 +300,9 @@ class PrecisionManager:
         
         # 获取最新GSS数据和GSS_increase数据
         gss_data, gss_increase_data = self.gss_monitor.log_step()
+        
+        # 获取当前阈值 (两阶段策略)
+        current_threshold = self._get_current_threshold()
         
         # 统计当前FP32层数量
         current_fp32_count = sum(1 for prec in self.current_precision.values() 
@@ -284,8 +322,8 @@ class PrecisionManager:
             # 判断是否需要切换到FP32：满足任一条件
             switch_to_fp32 = False
             if current_prec != "FP32":
-                # 检查GSS阈值条件
-                if gss > self.args.gss_threshold:
+                # 检查GSS阈值条件 (使用两阶段阈值)
+                if gss > current_threshold:
                     switch_to_fp32 = True
                 # 检查GSS增长条件（至少有5步历史数据）
                 elif len(self.gss_monitor.recent_history[layer_id]) >= 5 and \
@@ -296,20 +334,20 @@ class PrecisionManager:
                 # 检查是否已达FP32层上限
                 if current_fp32_count < self.args.max_fp32_layers:
                     self.current_precision[layer_id] = "FP32"
-                    self.lock_counter[layer_id] = 3  # 锁定3步
+                    self.lock_counter[layer_id] = 100  # 锁定100步，防止频繁切换
                     current_fp32_count += 1
                     logger.info(
-                        f"层 {layer_id} 切换到FP32 (GSS: {gss:.2f}, "
+                        f"层 {layer_id} 切换到FP32 (GSS: {gss:.2f} > {current_threshold:.2f}, "
                         f"GSS增长: {gss_increase:.2f})"
                     )
             
-            # 判断是否需要切换回FP16
-            elif current_prec == "FP32" and gss <= self.args.gss_threshold:
+            # 判断是否需要切换回FP16 (使用当前阈值)
+            elif current_prec == "FP32" and gss <= current_threshold:
                 self.current_precision[layer_id] = "FP16"
-                self.lock_counter[layer_id] = 3  # 锁定3步
+                self.lock_counter[layer_id] = 100  # 锁定100步，防止频繁切换
                 current_fp32_count -= 1
                 logger.info(
-                    f"层 {layer_id} 切换到FP16 (GSS: {gss:.2f}, "
+                    f"层 {layer_id} 切换到FP16 (GSS: {gss:.2f} <= {current_threshold:.2f}, "
                     f"GSS增长: {gss_increase:.2f})"
                 )
         
@@ -385,9 +423,9 @@ class PrecisionManager:
 
 
 @torch.no_grad()
-def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, device, batch_size):
+def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, device, batch_size, model_dtype=torch.float16):
     _time = time.time()
-    val_data = datasets.load_dataset("/data/datasets/c4_en", split="validation", streaming=True)
+    val_data = datasets.load_dataset("allenai/c4", "en", split="validation", streaming=True)
     val_data = val_data.shuffle(seed=42)
     logger.info(f"Loaded validation dataset in {time.time() - _time:.2f} seconds")
 
@@ -401,12 +439,14 @@ def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, 
     )
     val_data_mapped.batch = lambda batch_size: training_utils.batch_fn(val_data_mapped, batch_size)
 
-    target_eval_tokens = 10_000_000
+    # 减少 eval tokens 加快评估速度 (1M tokens 约 4000 个 batch)
+    target_eval_tokens = 1_000_000
     evaluated_on_tokens = 0
     total_loss = torch.tensor(0.0).to(device)
-    total_batches = 1
+    total_batches = 0
     logger.info(f"Eval set prepared in {time.time() - _time:.2f} seconds")
 
+    eval_start = time.time()
     for batch in val_data_mapped.batch(batch_size=batch_size):
         if evaluated_on_tokens > target_eval_tokens:
             break
@@ -415,12 +455,17 @@ def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, 
         batch = {k: v.to(device) for k, v in batch.items()}
         labels = batch["input_ids"].clone()
         labels[labels == pad_idx] = -100
-        loss = model(** batch, labels=labels).loss
+        # 模型内部逐层控制精度，不使用全局 autocast
+        loss = model(**batch, labels=labels).loss
         total_loss += loss.detach()
 
         evaluated_on_tokens += (batch["input_ids"] != pad_idx).sum().item() * world_size
+        
+        # 每 100 个 batch 打印进度
+        if total_batches % 100 == 0 and global_rank == 0:
+            logger.info(f"Eval progress: {evaluated_on_tokens/1e6:.2f}M / {target_eval_tokens/1e6:.1f}M tokens")
 
-    total_loss = total_loss / total_batches
+    total_loss = total_loss / max(total_batches, 1)  # 防止除零
 
     # Gather losses across all GPUs
     gathered_losses = [torch.zeros_like(total_loss) for _ in range(world_size)]
@@ -468,8 +513,8 @@ def main(args):
         logger.info(f"{k:30} {v}")
     logger.info("*" * 40)
 
-    # 加载数据集
-    data = datasets.load_dataset("/data/datasets/c4_en", split="train", streaming=True)
+    # 加载数据集 (使用 HuggingFace 镜像)
+    data = datasets.load_dataset("allenai/c4", "en", split="train", streaming=True)
     seed_for_shuffle = 42 
     logger.info(f"Shuffling data with seed {seed_for_shuffle}")
     data = data.shuffle(seed=seed_for_shuffle)
@@ -478,8 +523,8 @@ def main(args):
             data, rank=global_rank, world_size=world_size,
         )
 
-    # 初始化tokenizer
-    tokenizer = AutoTokenizer.from_pretrained("/data/pretrained_models/t5-base", model_max_length=args.max_length)
+    # 初始化tokenizer (从 HuggingFace Hub 加载)
+    tokenizer = AutoTokenizer.from_pretrained("t5-base", model_max_length=args.max_length)
 
     def preprocess_batched(batch):
         return tokenizer(
@@ -547,11 +592,8 @@ def main(args):
         logger.info("*" * 40)
 
 
-    # 移动模型到设备
-    if args.dtype in ["bf16", "bfloat16"]:
-        model = model.to(device=device, dtype=torch.bfloat16)
-    else:
-        model = model.to(device=device, dtype=torch.float32)
+    # 移动模型到设备 (精度由模型内部逐层控制，不做全局转换)
+    model = model.to(device=device)
         
     # 初始化日志
     logfile = None
@@ -604,7 +646,24 @@ def main(args):
     if 'galore' in args.optimizer.lower():
         logger.info(f"GaLore enabled params: {sum(p.numel() for p in galore_params) / 1_000_000:.2f}M")
     logger.info(f"Saving model to {args.save_dir} every {args.save_every} steps")
-
+    
+    # 初始化 wandb
+    if global_rank == 0 and args.wandb:
+        if not WANDB_AVAILABLE:
+            logger.warning("wandb not installed, skipping wandb logging")
+        else:
+            model_name = os.path.basename(args.model_config).replace(".json", "")
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            run_name = args.wandb_run_name or f"gnmr_{model_name}_{timestamp}"
+            wandb.init(
+                project=args.wandb_project,
+                entity=args.wandb_entity,
+                name=run_name,
+                config=vars(args),
+                dir=args.save_dir,
+                tags=["gnmr", "fp16-fp32", model_name],
+            )
+            logger.info(f"Wandb initialized: project={args.wandb_project}, run={run_name}")
     
     # 初始化优化器
     if args.optimizer.lower() == "adam":
@@ -712,6 +771,17 @@ def main(args):
     update_time = time.time()
     local_step = 0
     lossf = torch.tensor(0.0, dtype=torch.float32).to(device)
+    # 确定模型精度类型
+    if args.dtype in ["bf16", "bfloat16"]:
+        model_dtype = torch.bfloat16
+    elif args.dtype in ["fp16", "float16"]:
+        model_dtype = torch.float16
+    else:
+        model_dtype = torch.float32
+    
+    # 注: 模型内部已处理精度转换 (FP32 计算, FP16 残差)
+    # 不需要 GradScaler，因为 loss 在 FP32 计算
+    
     setup_logging(logfile)
 
     # 训练主循环
@@ -733,25 +803,21 @@ def main(args):
         labels[labels == pad_idx] = -100
         tokens_seen += (batch["input_ids"] != pad_idx).sum().item() * world_size
 
-        # 前向计算
-        loss = model(** batch, labels=labels).loss
+        # 前向计算 (模型内部逐层控制精度，不使用全局 autocast)
+        loss = model(**batch, labels=labels).loss
         scaled_loss = loss / args.gradient_accumulation
+        
+        # 反向传播 (模型内部处理精度，不需要 GradScaler)
         scaled_loss.backward()
 
         lossf += loss.detach()
 
-        # 梯度裁剪
-        if args.grad_clipping > 0:
-            if layer_wise_flag:
-                for p in model.parameters():
-                    if p.requires_grad and p.grad is not None:
-                        torch.nn.utils.clip_grad_norm_(p, args.grad_clipping)
-            else:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clipping)
-
         # 梯度累积更新
         if local_step % args.gradient_accumulation == 0:
             if not layer_wise_flag:
+                # 梯度裁剪 (可选)
+                if args.grad_clipping > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clipping)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
@@ -761,19 +827,24 @@ def main(args):
             # 更新精度策略
             precision_manager.update_precision_policy()
             
-            # 打印状态
+            # 打印状态和 wandb 日志
             if global_rank == 0:
                 precision_manager.print_precision_status(interval=50)
                 pbar.update(1)
+                
+                # Wandb 训练日志 (与 CoMP 格式一致)
+                if args.wandb and WANDB_AVAILABLE:
+                    avg_loss = lossf.item() / (local_step if local_step > 0 else 1)
+                    current_lr = scheduler.get_last_lr()[0] if hasattr(scheduler, 'get_last_lr') else args.lr
+                    step_time = time.time() - update_time
+                    wandb.log({
+                        "train/loss": avg_loss,
+                        "train/lr": current_lr,
+                        "train/step_time": step_time,
+                        "train/step": update_step,
+                    }, step=update_step)
 
-        # 评估模型
-        if update_step % args.eval_every == 0 and update_step > 0 and global_rank == 0:
-            model.eval()
-            eval_loss, eval_tokens = evaluate_model(
-                model, preprocess_batched, pad_idx, global_rank, world_size, device, args.batch_size
-            )
-            logger.info(f"Eval at step {update_step}: loss {eval_loss:.4f} (evaluated on {eval_tokens / 1e6:.2f}M tokens)")
-            model.train()
+        # 中间评估已禁用，只在训练结束后进行最终评估
 
         # 保存模型
         if args.save_dir is not None and update_step % args.save_every == 0 and update_step > 0 and global_rank == 0:
@@ -802,6 +873,38 @@ def main(args):
     if global_rank == 0 and args.save_dir:
         precision_manager.export_precision_history(fmt="csv")
         precision_manager.gss_monitor.export_history(fmt="csv")
+    
+    # 最终评估
+    if global_rank == 0:
+        logger.info("=" * 50)
+        logger.info("Training completed. Running final evaluation...")
+        model.eval()
+        eval_loss, eval_tokens = evaluate_model(
+            model, preprocess_batched, pad_idx, global_rank, world_size, device, args.batch_size, model_dtype
+        )
+        logger.info(f"Final eval: loss {eval_loss:.4f} (evaluated on {eval_tokens / 1e6:.2f}M tokens)")
+        
+        # Wandb 最终评估日志
+        if args.wandb and WANDB_AVAILABLE:
+            wandb.log({
+                "eval/final_loss": eval_loss,
+                "eval/final_tokens": eval_tokens,
+            })
+    
+    # 保存最终模型
+    if global_rank == 0 and args.save_dir:
+        final_path = os.path.join(args.save_dir, "final")
+        os.makedirs(final_path, exist_ok=True)
+        if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+            torch.save(model.module.state_dict(), os.path.join(final_path, "pytorch_model.bin"))
+        else:
+            torch.save(model.state_dict(), os.path.join(final_path, "pytorch_model.bin"))
+        logger.info(f"Final model saved to {final_path}")
+    
+    # 关闭 wandb
+    if global_rank == 0 and args.wandb and WANDB_AVAILABLE:
+        wandb.finish()
+        logger.info("Wandb run finished")
 
     # 释放资源
     precision_manager.release()

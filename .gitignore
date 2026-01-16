@@ -1,0 +1,8 @@
+
+# Data files
+data/
+checkpoints/
+__pycache__/
+*.pyc
+wandb/
+gss_logs/

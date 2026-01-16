@@ -25,13 +25,48 @@ class PreprocessedIterableDataset(IterableDataset):
 
         batch = []
         for example in iter_data:
-            tokenized_example = self.tokenizer(
-                example["sentence"],
-                max_length=self.max_length,
-                truncation=True,
-                padding="max_length",
-                return_tensors="pt",
-            )
+            # 【修复】检查数据是否已经被 tokenize 过
+            if "input_ids" in example:
+                # 已经 tokenize 过的数据，直接使用
+                input_ids = example["input_ids"]
+                attention_mask = example.get("attention_mask")
+                
+                # 确保是 tensor
+                if not isinstance(input_ids, torch.Tensor):
+                    input_ids = torch.tensor(input_ids, dtype=torch.long)
+                if attention_mask is not None and not isinstance(attention_mask, torch.Tensor):
+                    attention_mask = torch.tensor(attention_mask, dtype=torch.long)
+                
+                # 截断或填充到 max_length
+                if len(input_ids) > self.max_length:
+                    input_ids = input_ids[:self.max_length]
+                    if attention_mask is not None:
+                        attention_mask = attention_mask[:self.max_length]
+                elif len(input_ids) < self.max_length:
+                    pad_len = self.max_length - len(input_ids)
+                    pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+                    input_ids = torch.cat([input_ids, torch.full((pad_len,), pad_token_id, dtype=torch.long)])
+                    if attention_mask is not None:
+                        attention_mask = torch.cat([attention_mask, torch.zeros(pad_len, dtype=torch.long)])
+                
+                if attention_mask is None:
+                    attention_mask = (input_ids != self.tokenizer.pad_token_id).long()
+                
+                tokenized_example = {
+                    "input_ids": input_ids.unsqueeze(0),
+                    "attention_mask": attention_mask.unsqueeze(0),
+                }
+            else:
+                # 原始文本数据，需要 tokenize
+                text = example.get("text") or example.get("sentence") or ""
+                tokenized_example = self.tokenizer(
+                    text,
+                    max_length=self.max_length,
+                    truncation=True,
+                    padding="max_length",
+                    return_tensors="pt",
+                )
+            
             batch.append(tokenized_example)
 
             if len(batch) == self.batch_size:

@@ -17,7 +17,9 @@ DEEPSEEK_V3_PRECISION_CONFIG = {
     # 高精度模块固定类型（所有层统一）
     "fixed_high_precision": PrecisionType.FP32,
     # 低精度模块默认类型
-    "default_low_precision": PrecisionType.BF16
+    # 【重要修复】FP16 动态范围有限（max ~65504），从头训练时容易溢出导致 NaN
+    # 改为 FP32 以确保数值稳定性（或者可以考虑 BF16 作为折中方案）
+    "default_low_precision": PrecisionType.FP32  # 原来是 FP16，改为 FP32
 }
 
 def cast_tensor(tensor: torch.Tensor, dtype: PrecisionType) -> torch.Tensor:

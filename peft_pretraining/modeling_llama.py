@@ -254,22 +254,34 @@ class LlamaDecoderLayer(nn.Module):
         self.low_precision = low_precision    # 该层低精度类型（支持按层配置）
         
         # 注意力层和MLP层使用高精度（全局固定）
-        self.self_attn = LlamaAttention(config=config).to(dtype=high_precision.value)
+        # 注意：必须在创建后立即转换dtype，然后显式设置每个参数
+        self.self_attn = LlamaAttention(config=config)
         self.mlp = LlamaMLP(
             hidden_size=self.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
-        ).to(dtype=high_precision.value)
+        )
+        
+        # 显式将attention和mlp的所有参数转换为high_precision
+        for param in self.self_attn.parameters():
+            param.data = param.data.to(dtype=high_precision.value)
+        for param in self.mlp.parameters():
+            param.data = param.data.to(dtype=high_precision.value)
         
         # 归一化层固定FP32
         self.input_layernorm = LlamaRMSNorm(
             config.hidden_size, 
             eps=config.rms_norm_eps
-        ).to(dtype=DEEPSEEK_V3_PRECISION_CONFIG["fp32_modules"]["norm"].value)
+        )
         self.post_attention_layernorm = LlamaRMSNorm(
             config.hidden_size, 
             eps=config.rms_norm_eps
-        ).to(dtype=DEEPSEEK_V3_PRECISION_CONFIG["fp32_modules"]["norm"].value)
+        )
+        # 显式设置norm层参数为FP32
+        for param in self.input_layernorm.parameters():
+            param.data = param.data.to(dtype=torch.float32)
+        for param in self.post_attention_layernorm.parameters():
+            param.data = param.data.to(dtype=torch.float32)
 
 
     def forward(
@@ -397,9 +409,11 @@ class LlamaPreTrainedModel(PreTrainedModel):
                     module.weight.data[module.padding_idx].zero_(),
                     DEEPSEEK_V3_PRECISION_CONFIG["fp32_modules"]["embedding"]
                 )
-        # 线性层根据所在模块精度初始化
+        # 线性层：保持原有dtype进行初始化 (不改变精度设置)
         elif isinstance(module, nn.Linear):
-            module.weight.data.normal_(mean=0.0, std=std)
+            # 获取当前权重的dtype，确保初始化后保持一致
+            original_dtype = module.weight.data.dtype
+            module.weight.data = module.weight.data.to(torch.float32).normal_(mean=0.0, std=std).to(original_dtype)
             if module.bias is not None:
                 module.bias.data.zero_()
 
@@ -484,12 +498,13 @@ class LlamaModel(LlamaPreTrainedModel):
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
 
-        # 嵌入层固定FP32
+        # 嵌入层固定FP32 (显式设置参数dtype)
         self.embed_tokens = nn.Embedding(
             config.vocab_size, 
             config.hidden_size, 
             self.padding_idx
-        ).to(dtype=DEEPSEEK_V3_PRECISION_CONFIG["fp32_modules"]["embedding"].value)
+        )
+        self.embed_tokens.weight.data = self.embed_tokens.weight.data.to(dtype=torch.float32)
         
         # 初始化带精度配置的解码器层
         self.layers = nn.ModuleList()
@@ -503,11 +518,13 @@ class LlamaModel(LlamaPreTrainedModel):
             )
             self.layers.append(layer)
         
-        # 输出归一化层固定FP32
+        # 输出归一化层固定FP32 (显式设置参数dtype)
         self.norm = LlamaRMSNorm(
             config.hidden_size, 
             eps=config.rms_norm_eps
-        ).to(dtype=DEEPSEEK_V3_PRECISION_CONFIG["fp32_modules"]["norm"].value)
+        )
+        for param in self.norm.parameters():
+            param.data = param.data.to(dtype=torch.float32)
 
         self.gradient_checkpointing = False
         self.post_init()
@@ -683,12 +700,13 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
         super().__init__(config)
         self.model = LlamaModel(config)
         
-        # LM头部固定FP32
+        # LM头部固定FP32 (显式设置参数dtype)
         self.lm_head = nn.Linear(
             config.hidden_size, 
             config.vocab_size, 
             bias=False
-        ).to(dtype=DEEPSEEK_V3_PRECISION_CONFIG["fp32_modules"]["lm_head"].value)
+        )
+        self.lm_head.weight.data = self.lm_head.weight.data.to(dtype=torch.float32)
         
         self.post_init()
 
